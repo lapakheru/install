@@ -2,8 +2,35 @@
 # ==================================================
 # SISIPAN 1: KONFIGURASI BOT & FUNGSI LAPORAN
 # ==================================================
-# Ganti dengan Token Bot Anda
-BOT_TOKEN="8401742770:AAFs81f2dBEfAIgr9uq2i_96ryclSG95ue8"
+# Optional credentials: environment or root-only files (see README).
+read_borneo_secret() {
+    local file="/etc/borneo/secrets/$1" value
+    [[ -f $file && ! -L $file && $(stat -c '%u:%a' "$file") == 0:600 ]] || return 1
+    IFS= read -r value < "$file" || [[ -n $value ]] || return 1
+    printf '%s' "$value"
+}
+
+telegram_curl() {
+    local token=$1 method=$2
+    shift 2
+    [[ $token =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]] || return 1
+    # Pass the URL on stdin, not in curl's command line.
+    printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" |
+        curl -q -fsS --max-time 10 --config - "$@"
+}
+
+ipinfo_lookup() {
+    local field=$1 token
+    token=${BORNEO_IPINFO_TOKEN:-$(read_borneo_secret ipinfo-token)}
+    if [[ $token =~ ^[a-zA-Z0-9_-]+$ ]]; then
+        printf 'header = "Authorization: Bearer %s"\n' "$token" |
+            curl -q -fsS --max-time 10 --config - "https://ipinfo.io/$field"
+    else
+        curl -fsS --max-time 10 "https://ipinfo.io/$field"
+    fi
+}
+
+BOT_TOKEN=${BORNEO_TELEGRAM_PROGRESS_TOKEN:-${BOT_TOKEN:-$(read_borneo_secret telegram-progress-token)}}
 
 # Fungsi Update Progress Bar (Realtime)
 function update_progress() {
@@ -12,7 +39,7 @@ function update_progress() {
     local token="$BOT_TOKEN"
 
     # Jika tidak dijalankan oleh bot (Manual SSH), skip lapor ke Telegram
-    if [[ -z "$AUTO_CHATID" ]]; then return; fi
+    if [[ -z ${AUTO_CHATID:-} || -z ${AUTO_MSGID:-} || -z $BOT_TOKEN ]]; then return; fi
 
     # Logika Bar (20 Kotak)
     local completed=$(( percent / 5 ))
@@ -31,7 +58,7 @@ function update_progress() {
     text+="Tinggal Ngopi..Aja..%0A"
 
     # Kirim Request Edit Pesan ke Telegram
-    curl -s -X POST "https://api.telegram.org/bot${token}/editMessageText" \
+    telegram_curl "$token" editMessageText \
         -d chat_id="${AUTO_CHATID}" \
         -d message_id="${AUTO_MSGID}" \
         -d text="${text}" \
@@ -40,9 +67,10 @@ function update_progress() {
 
 # Fungsi Laporan Akhir (Selesai)
 function send_final_report() {
-    if [[ -z "$AUTO_CHATID" ]]; then return; fi
+    if [[ -z ${AUTO_CHATID:-} || -z ${AUTO_MSGID:-} || -z $BOT_TOKEN ]]; then return; fi
     
-    local domain_vps=$(cat /etc/xray/domain 2>/dev/null || echo "Belum Diset")
+    local domain_vps
+    domain_vps=$(cat /etc/xray/domain 2>/dev/null || echo "Belum Diset")
     local TEXT_FINAL="✅ <b>INSTALLATION COMPLETED!</b>%0A"
     TEXT_FINAL+="▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬%0A"
     TEXT_FINAL+="📡 <b>IP VPS   :</b> <code>$IP</code>%0A"
@@ -55,12 +83,12 @@ function send_final_report() {
 
     local KEYBOARD='{"inline_keyboard": [[{"text": "🔙 KEMBALI KE MENU", "callback_data": "menu"}]]}'
 
-    curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/editMessageText" \
+    telegram_curl "$BOT_TOKEN" editMessageText \
          -d chat_id="$AUTO_CHATID" \
          -d message_id="$AUTO_MSGID" \
          -d text="$TEXT_FINAL" \
          -d parse_mode="html" \
-         -d reply_markup="$KEYBOARD"
+         -d reply_markup="$KEYBOARD" >/dev/null
 }
 # ==================================================
 Green="\e[92;1m"
@@ -153,7 +181,10 @@ gem install lolcat
 apt install wondershaper -y
 clear
 # REPO    
-    REPO="https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/"
+BORNEO_REVISION="927d8b334e1cdc009b4d2b293d7f398eb054f1a3"
+BORNEO_TLS_SHA256="448517a247ef1cdaf5435d00378dbda2c199b49ac823ba36a9881dcfeef8795e"
+REPO="https://raw.githubusercontent.com/lapakheru/borneo/${BORNEO_REVISION}/"
+export BORNEO_ASSET_BASE="$REPO"
 
 ####
 start=$(date +%s)
@@ -230,42 +261,14 @@ function first_setup(){
     echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
     echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
     print_success "Directory Xray"
-    if [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "ubuntu" ]]; then
-    echo "Setup Dependencies $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-    sudo apt update -y
-    apt-get install --no-install-recommends software-properties-common
-    add-apt-repository ppa:vbernat/haproxy-2.0 -y
-    apt-get -y install haproxy=2.0.\*
-elif [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "debian" ]]; then
-    echo "Setup Dependencies For OS Is $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-    curl https://haproxy.debian.net/bernat.debian.org.gpg |
-        gpg --dearmor >/usr/share/keyrings/haproxy.debian.net.gpg
-    echo deb "[signed-by=/usr/share/keyrings/haproxy.debian.net.gpg]" \
-        http://haproxy.debian.net buster-backports-1.8 main \
-        >/etc/apt/sources.list.d/haproxy.list
-    sudo apt-get update
-    apt-get -y install haproxy=1.8.\*
-else
-    echo -e " Your OS Is Not Supported ($(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g') )"
-    exit 1
-fi
+    apt-get update && apt-get install -y haproxy
 }
 
 # GEO PROJECT
 clear
 function nginx_install() {
-    # // Checking System
-    if [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "ubuntu" ]]; then
-        print_install "Setup nginx For OS Is $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-        # // sudo add-apt-repository ppa:nginx/stable -y 
-        sudo apt-get install nginx -y 
-    elif [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "debian" ]]; then
-        print_success "Setup nginx For OS Is $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-        apt -y install nginx 
-    else
-        echo -e " Your OS Is Not Supported ( ${YELLOW}$(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')${FONT} )"
-        # // exit 1
-    fi
+    print_install "Setup nginx"
+    apt-get install -y nginx
 }
 
 # Update and remove packages
@@ -318,17 +321,21 @@ if [[ $host == "1" ]]; then
 echo -e "   \e[1;32mPlease Enter Your Subdomain $NC"
 read -p "   Subdomain: " host1
 echo "IP=" >> /var/lib/kyt/ipvps.conf
-echo $host1 > /etc/xray/domain
-echo $host1 > /root/domain
+printf '%s\n' "$host1" > /etc/xray/domain || return 1
 echo ""
 elif [[ $host == "2" ]]; then
 #install cf
-wget ${REPO}files/cf.sh && chmod +x cf.sh && ./cf.sh
-rm -f /root/cf.sh
+local cf_script
+cf_script=$(mktemp) || return 1
+if ! curl -fsSL "${REPO}files/cf.sh" -o "$cf_script" || ! bash "$cf_script"; then
+    rm -f -- "$cf_script"
+    return 1
+fi
+rm -f -- "$cf_script"
 clear
 else
-print_install "Random Subdomain/Domain is Used"
-clear
+print_error "Pilih domain sendiri (1) atau domain script (2)."
+return 1
     fi
 }
 
@@ -336,8 +343,8 @@ clear
 #GANTI PASSWORD DEFAULT
 restart_system(){
 #IZIN SCRIPT
-curl "ipinfo.io/org?token=7a814b6263b02c" > /root/.isp 
-curl "ipinfo.io/city?token=7a814b6263b02c" > /root/.city
+ipinfo_lookup org > /root/.isp
+ipinfo_lookup city > /root/.city
 MYIP=$(curl -sS ipv4.icanhazip.com)
 echo -e "\e[32mloading...\e[0m" 
 clear
@@ -377,9 +384,8 @@ else
 sts="${Error}"
 fi
 TIMES="10"
-CHATID="1469244768"
-KEY="8401742770:AAFs81f2dBEfAIgr9uq2i_96ryclSG95ue8"
-URL="https://api.telegram.org/bot$KEY/sendMessage"
+local CHATID=${BORNEO_TELEGRAM_NOTIFY_CHAT_ID:-$(read_borneo_secret telegram-notify-chat-id)}
+local KEY=${BORNEO_TELEGRAM_NOTIFY_TOKEN:-$(read_borneo_secret telegram-notify-token)}
 ISP=$(cat /root/.isp)
 IP=$(curl -sS ipv4.icanhazip.com)
 CITY=$(cat /root/.city)
@@ -403,28 +409,32 @@ TEXT="<b>⚡ NOTIF INSTALL SCRIPT ⚡</b>%0A"
     # Tombol Gabungan
     local BUTTONS='{"inline_keyboard": [[{"text": "🛒 ORDER", "url": "https://t.me/ScriptVps_Alpha_bot"}], [{"text": "🔙 KEMBALI KE MENU", "callback_data": "menu"}]]}'
 
-    curl -s -d "chat_id=$CHATID&disable_web_page_preview=1&text=$TEXT&parse_mode=html&reply_markup=$BUTTONS" $URL >/dev/null
+    if [[ $CHATID =~ ^-?[0-9]+$ && -n $KEY ]]; then
+        telegram_curl "$KEY" sendMessage \
+            -d "chat_id=$CHATID&disable_web_page_preview=1&text=$TEXT&parse_mode=html&reply_markup=$BUTTONS" >/dev/null
+    fi
 }
 clear
 # Pasang SSL
 function pasang_ssl() {
-clear
-print_install "Memasang SSL Pada Domain"
-    rm -rf /etc/xray/xray.key
-    rm -rf /etc/xray/xray.crt
-    domain=$(cat /root/domain)
-    STOPWEBSERVER=$(lsof -i:80 | cut -d' ' -f1 | awk 'NR==2 {print $1}')
-    rm -rf /root/.acme.sh
-    mkdir /root/.acme.sh
-    systemctl stop $STOPWEBSERVER
-    systemctl stop nginx
-    curl https://acme-install.netlify.app/acme.sh -o /root/.acme.sh/acme.sh
-    chmod +x /root/.acme.sh/acme.sh
-    /root/.acme.sh/acme.sh --upgrade --auto-upgrade
-    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    /root/.acme.sh/acme.sh --issue -d $domain --standalone -k ec-256
-    ~/.acme.sh/acme.sh --installcert -d $domain --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc
-    chmod 777 /etc/xray/xray.key
+    print_install "Memasang SSL Pada Domain"
+    local helper domain
+    domain=$(< /etc/xray/domain) || return 1
+    domain=${domain,,}
+    # Install critical TLS tools separately: legacy package bundles can fail as a unit.
+    apt-get install -y socat openssl ca-certificates curl dnsutils iproute2 util-linux tar || return 1
+    helper=$(mktemp) || return 1
+    if ! curl --proto '=https' -fsSL --retry 3 "${REPO}files/borneo-tls" -o "$helper" ||
+       ! printf '%s  %s\n' "$BORNEO_TLS_SHA256" "$helper" | sha256sum --check --status ||
+       ! bash -n "$helper" ||
+       ! install -D -m 0755 -o root -g root "$helper" /usr/local/libexec/borneo-tls; then
+        print_error "Unduhan atau verifikasi checksum helper TLS gagal"
+        rm -f -- "$helper"
+        return 1
+    fi
+    rm -f -- "$helper"
+    /usr/local/libexec/borneo-tls issue-initial "$domain" || return 1
+    printf '%s\n' "$domain" > /etc/xray/domain && printf '%s\n' "$domain" > /root/domain || return 1
     print_success "SSL Certificate"
 }
 
@@ -436,7 +446,7 @@ rm -rf /etc/vmess/.vmess.db
     rm -rf /etc/ssh/.ssh.db
     rm -rf /etc/bot/.bot.db
     rm -rf /etc/user-create/user.log
-    mkdir -p /etc/bot
+    install -d -m 0700 -o root -g root /etc/bot || return 1
     mkdir -p /etc/xray
     mkdir -p /etc/vmess
     mkdir -p /etc/vless
@@ -465,7 +475,7 @@ rm -rf /etc/vmess/.vmess.db
     touch /etc/trojan/.trojan.db
     touch /etc/shadowsocks/.shadowsocks.db
     touch /etc/ssh/.ssh.db
-    touch /etc/bot/.bot.db
+    install -m 0600 -o root -g root /dev/null /etc/bot/.bot.db || return 1
     echo "& plughin Account" >>/etc/vmess/.vmess.db
     echo "& plughin Account" >>/etc/vless/.vless.db
     echo "& plughin Account" >>/etc/trojan/.trojan.db
@@ -474,43 +484,43 @@ rm -rf /etc/vmess/.vmess.db
     echo "echo -e 'Vps Config User Account'" >> /etc/user-create/user.log
     }
 #Instal Xray
+config_download() (
+    local source=$1 dest=$2 tmp
+    tmp=$(mktemp "${dest}.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    curl --proto '=https' -fsSL --retry 3 "${REPO}$source" -o "$tmp" &&
+        [[ -s $tmp ]] && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$dest"
+)
+
 function install_xray() {
 clear
     print_install "Core Xray Latest Version"
-    domainSock_dir="/run/xray";! [ -d $domainSock_dir ] && mkdir  $domainSock_dir
-    chown www-data.www-data $domainSock_dir
-    
-    # / / Ambil Xray Core Version Terbaru
-latest_version="$(curl -s https://api.github.com/repos/XTLS/Xray-core/releases | grep tag_name | sed -E 's/.*"v(.*)".*/\1/' | head -n 1)"
-bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install -u www-data --version $latest_version
+    local domain xray_installer
+    domain=$(< /etc/xray/domain) || return 1
+    install -d -o www-data -g www-data /run/xray || return 1
 
-    # // Ambil Config Server
-    wget -O /etc/xray/config.json "${REPO}config/config.json" >/dev/null 2>&1
-    wget -O /etc/systemd/system/runn.service "${REPO}files/runn.service" >/dev/null 2>&1
-    #chmod +x /usr/local/bin/xray
-    domain=$(cat /etc/xray/domain)
-    IPVS=$(cat /etc/xray/ipvps)
-    print_success "Core Xray 1.8.1 Latest Version"
-    
-    # Settings UP Nginix Server
-    clear
-    curl -s ipinfo.io/city >>/etc/xray/city
-    curl -s ipinfo.io/org | cut -d " " -f 2-10 >>/etc/xray/isp
+    # The upstream installer selects the latest release; fail on download/install errors.
+    xray_installer=$(mktemp) || return 1
+    if ! curl --proto '=https' -fsSL --retry 3 https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh -o "$xray_installer" ||
+       ! [[ -s $xray_installer ]] || ! bash "$xray_installer" install -u www-data; then
+        rm -f -- "$xray_installer"
+        return 1
+    fi
+    rm -f -- "$xray_installer"
+
     print_install "Memasang Konfigurasi Packet"
-    wget -O /etc/haproxy/haproxy.cfg "${REPO}config/haproxy.cfg" >/dev/null 2>&1
-    wget -O /etc/nginx/conf.d/xray.conf "${REPO}config/xray.conf" >/dev/null 2>&1
-    sed -i "s/xxx/${domain}/g" /etc/haproxy/haproxy.cfg
-    sed -i "s/xxx/${domain}/g" /etc/nginx/conf.d/xray.conf
-    sudo curl -fsSL https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/nginx.conf -o /etc/nginx/nginx.conf
-    
-cat /etc/xray/xray.crt /etc/xray/xray.key | tee /etc/haproxy/hap.pem
-
-    # > Set Permission
-    chmod +x /etc/systemd/system/runn.service
+    config_download config/config.json /etc/xray/config.json &&
+    config_download files/runn.service /etc/systemd/system/runn.service &&
+    config_download config/haproxy.cfg /etc/haproxy/haproxy.cfg &&
+    config_download config/nginx.conf /etc/nginx/nginx.conf &&
+    config_download config/xray.conf /etc/nginx/conf.d/xray.conf || return 1
+    sed -i "s/xxx/$domain/g" /etc/haproxy/haproxy.cfg /etc/nginx/conf.d/xray.conf || return 1
+    ipinfo_lookup city >> /etc/xray/city
+    ipinfo_lookup org | cut -d ' ' -f 2-10 >> /etc/xray/isp
 
     # > Create Service
     rm -rf /etc/systemd/system/xray.service.d
-    cat >/etc/systemd/system/xray.service <<EOF
+    cat >/etc/systemd/system/xray.service <<EOF || return 1
 [Unit]
 Description=Xray Service
 Documentation=https://github.com
@@ -532,8 +542,8 @@ WantedBy=multi-user.target
 
 EOF
     chown -R www-data:www-data /var/log/xray
-    systemctl daemon-reload
-print_success "Konfigurasi Packet"
+    systemctl daemon-reload && /usr/local/libexec/borneo-tls validate || return 1
+    print_success "Konfigurasi Packet"
 }
 
 function ssh(){
@@ -612,7 +622,7 @@ print_success "Password SSH"
 function udp_mini(){
 clear
 print_install "Memasang Service Limit IP & Quota"
-wget -q https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/fv-tunnel && chmod +x fv-tunnel && ./fv-tunnel
+wget -q "${REPO}config/fv-tunnel" && chmod +x fv-tunnel && ./fv-tunnel
 
 # // Installing UDP Mini
 mkdir -p /usr/local/kyt/
@@ -639,28 +649,17 @@ print_success "Limit IP Service"
 function ssh_slow(){
 clear
 print_install "Memasang modul SlowDNS Server"
-    wget -q -O /tmp/nameserver "${REPO}files/nameserver" >/dev/null 2>&1
-    chmod +x /tmp/nameserver
-    
-    # 👇👇 TAMBAHAN BYPASS UNTUK BOT TELEGRAM 👇👇
-    if [[ -n "$AUTO_NS" ]]; then
-        echo "Bypass input NS untuk bot Telegram..."
-        
-        # 1. Hapus semua perintah 'read -p' di dalam script nameserver agar tidak nyangkut
-        sed -i '/read -p/d' /tmp/nameserver
-        
-        # 2. Suntikkan variabel NS_DOMAIN secara paksa ke baris ke-2 script
-        # (Kita masukkan beberapa nama variabel umum karena kita tidak tahu pasti nama variabel di dalam file nameserver-nya)
-        sed -i "2i NS_DOMAIN=\"$AUTO_NS\"" /tmp/nameserver
-        sed -i "2i ns_domain=\"$AUTO_NS\"" /tmp/nameserver
-        sed -i "2i nameserver=\"$AUTO_NS\"" /tmp/nameserver
-        sed -i "2i domain=\"$AUTO_NS\"" /tmp/nameserver
+    local nameserver_script
+    nameserver_script=$(mktemp) || return 1
+    if ! curl -fsSL "${REPO}files/nameserver" -o "$nameserver_script" ||
+       ! AUTO_NS="${AUTO_NS:-}" AUTO_CHATID="${AUTO_CHATID:-}" \
+         AUTO_MSGID="${AUTO_MSGID:-}" BORNEO_TELEGRAM_PROGRESS_TOKEN="$BOT_TOKEN" \
+         bash "$nameserver_script"; then
+        rm -f -- "$nameserver_script"
+        return 1
     fi
-    # 👆👆 =================================== 👆👆
-
-    # Jalankan script tanpa interaksi dan simpan log-nya
-    yes "" | bash /tmp/nameserver | tee -a /root/install.log
- print_success "SlowDNS"
+    rm -f -- "$nameserver_script"
+    print_success "SlowDNS"
 }
 
 clear
@@ -681,7 +680,7 @@ clear
 print_install "Menginstall Dropbear"
 # // Installing Dropbear
 apt-get install dropbear -y > /dev/null 2>&1
-wget -q -O /etc/default/dropbear https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/dropbear.conf
+wget -q -O /etc/default/dropbear "${REPO}config/dropbear.conf"
 chmod +x /etc/default/dropbear
 /etc/init.d/dropbear restart
 /etc/init.d/dropbear status
@@ -691,7 +690,7 @@ print_success "Dropbear"
 function ins_udpSSH(){
 clear
 print_install "Menginstall Udp-custom"
-wget -q https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/udp-custom/udp-custom.sh
+wget -q "${REPO}udp-custom/udp-custom.sh"
 chmod +x udp-custom.sh 
 bash udp-custom.sh
 rm -fr udp-custom.sh
@@ -725,7 +724,14 @@ function ins_openvpn(){
 clear
 print_install "Menginstall OpenVPN"
 #OpenVPN
-wget https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/config/openvpn && chmod +x openvpn && ./openvpn
+local ovpn_script
+apt-get install -y openvpn easy-rsa || return 1
+ovpn_script=$(mktemp) || return 1
+if ! curl -fsSL "${REPO}config/openvpn" -o "$ovpn_script" || ! bash "$ovpn_script"; then
+    rm -f -- "$ovpn_script"
+    return 1
+fi
+rm -f -- "$ovpn_script"
 /etc/init.d/openvpn restart
 print_success "OpenVPN"
 }
@@ -735,8 +741,13 @@ clear
 print_install "Memasang Backup Server"
 #BackupOption
 apt install rclone -y
-printf "q\n" | rclone config
-wget -O /root/.config/rclone/rclone.conf "${REPO}config/rclone.conf"
+# Keep existing remotes; optionally provision a root-only rclone config.
+if [[ -f /etc/borneo/secrets/rclone.conf && ! -L /etc/borneo/secrets/rclone.conf &&
+      $(stat -c '%u:%a' /etc/borneo/secrets/rclone.conf) == 0:600 ]]; then
+    install -D -m 0600 /etc/borneo/secrets/rclone.conf /root/.config/rclone/rclone.conf
+elif [[ -f /root/.config/rclone/rclone.conf ]]; then
+    chmod 0600 /root/.config/rclone/rclone.conf
+fi
 #Install Wondershaper
 cd /bin
 git clone  https://github.com/magnific0/wondershaper.git
@@ -746,22 +757,11 @@ cd
 rm -rf wondershaper
 echo > /home/limit
 apt install msmtp-mta ca-certificates bsd-mailx -y
-cat<<EOF>>/etc/msmtprc
-defaults
-tls on
-tls_starttls on
-tls_trust_file /etc/ssl/certs/ca-certificates.crt
-
-account default
-host smtp.gmail.com
-port 587
-auth on
-user oceantestdigital@gmail.com
-from oceantestdigital@gmail.com
-password jokerman77 
-logfile ~/.msmtp.log
-EOF
-chown -R www-data:www-data /etc/msmtprc
+# Supply a complete msmtp config (prefer passwordeval) outside the repo.
+if [[ -f /etc/borneo/secrets/msmtprc && ! -L /etc/borneo/secrets/msmtprc &&
+      $(stat -c '%u:%a' /etc/borneo/secrets/msmtprc) == 0:600 ]]; then
+    install -m 0600 -o root -g root /etc/borneo/secrets/msmtprc /etc/msmtprc
+fi
 wget -q -O /etc/ipserver "${REPO}files/ipserver" && bash /etc/ipserver
 print_success "Backup Server"
 }
@@ -809,7 +809,7 @@ echo "Banner /etc/kyt.txt" >>/etc/ssh/sshd_config
 sed -i 's@DROPBEAR_BANNER=""@DROPBEAR_BANNER="/etc/kyt.txt"@g' /etc/default/dropbear
 
 # Ganti Banner
-wget -O /etc/kyt.txt https://raw.githubusercontent.com/lapakheru/borneo/refs/heads/main/files/issue.net
+wget -O /etc/kyt.txt "${REPO}files/issue.net"
 print_success "Banner Terpasang"
 }
 
@@ -860,22 +860,17 @@ print_success "ePro WebSocket Proxy"
 function ins_restart(){
 clear
 print_install "Restarting  All Packet"
-/etc/init.d/nginx restart
 /etc/init.d/openvpn restart
 /etc/init.d/ssh restart
 /etc/init.d/dropbear restart
 /etc/init.d/vnstat restart
-systemctl restart haproxy
 /etc/init.d/cron restart
     systemctl daemon-reload
     systemctl start netfilter-persistent
-    systemctl enable --now nginx
-    systemctl enable --now xray
     systemctl enable --now rc-local
     systemctl enable --now dropbear
     systemctl enable --now openvpn
     systemctl enable --now cron
-    systemctl enable --now haproxy
     systemctl enable --now netfilter-persistent
     systemctl enable --now ws
 history -c
@@ -889,16 +884,20 @@ print_success "All Packet"
 }
 
 #Instal Menu
-function menu(){
+function menu() (
     clear
     print_install "Memasang Menu Packet"
-    wget ${REPO}menu/menu.zip
-    unzip menu.zip
-    chmod +x menu/*
-    mv menu/* /usr/local/sbin
-    rm -rf menu
-    rm -rf menu.zip
-}
+    local work file
+    work=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$work"' EXIT
+    curl --proto '=https' -fsSL --retry 3 "${REPO}menu/menu.zip" -o "$work/menu.zip" &&
+        unzip -q "$work/menu.zip" -d "$work" &&
+        [[ -s $work/menu/menu && -s $work/menu/fixcert && -s $work/menu/addhost ]] &&
+        install -m 0755 -- "$work"/menu/* /usr/local/sbin/ || exit 1
+    for file in menu fixcert addhost; do
+        [[ -x /usr/local/sbin/$file ]] && cmp -s "$work/menu/$file" "/usr/local/sbin/$file" || exit 1
+    done
+)
 
 # Membaut Default Menu 
 function profile(){
@@ -914,7 +913,7 @@ mesg n || true
 menu
 EOF
 mkdir -p /root/.info
-curl -sS "ipinfo.io/org?token=7a814b6263b02c" > /root/.info/.isp
+ipinfo_lookup org > /root/.info/.isp
 cat >/etc/cron.d/xp_all <<-END
 		SHELL=/bin/sh
 		PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
@@ -954,7 +953,7 @@ cat >/etc/cron.d/xp_all <<-END
     cat >/home/daily_reboot <<-END
 		5
 	END
-curl -sS "ipinfo.io/city?token=7a814b6263b02c" > /root/.info/.city
+ipinfo_lookup city > /root/.info/.city
 cat >/etc/systemd/system/rc-local.service <<EOF
 [Unit]
 Description=/etc/rc.local
@@ -1003,10 +1002,10 @@ print_install "Enable Service"
     systemctl enable --now rc-local
     systemctl enable --now cron
     systemctl enable --now netfilter-persistent
-    systemctl restart nginx
-    systemctl restart xray
-    systemctl restart cron
-    systemctl restart haproxy
+    /usr/local/libexec/borneo-tls validate || return 1
+    systemctl enable nginx haproxy xray && systemctl restart nginx &&
+        systemctl restart xray && systemctl restart haproxy || return 1
+    systemctl restart cron || return 1
     print_success "Enable Service"
     clear
 }
@@ -1152,28 +1151,74 @@ EOF
     print_success "Zivpn UDP (Auto-Sync & Anti-Reboot)"
 }
 ## MENJALANKAN FUNGSI INSTALLASI
+instal_gagal() {
+    print_error "$1"
+    update_progress 0 "INSTALASI GAGAL: $1"
+    exit 1
+}
+
+schedule_tls() {
+    cat > /etc/systemd/system/borneo-tls-renew.service <<'EOF' || return 1
+[Unit]
+Description=Borneo TLS renewal (Let's Encrypt)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Signal the entire ACME process group and restore interrupted listeners afterward.
+KillMode=control-group
+TimeoutStartSec=15min
+TimeoutStopSec=2min
+ExecStart=/usr/local/libexec/borneo-tls renew
+ExecStopPost=/usr/local/libexec/borneo-tls recover
+EOF
+    cat > /etc/systemd/system/borneo-tls-renew.timer <<'EOF' || return 1
+[Unit]
+Description=Check Borneo TLS certificate daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload && systemctl enable --now borneo-tls-renew.timer
+}
+
+validate_install() {
+    local unit
+    /usr/local/libexec/borneo-tls validate || return 1
+    for unit in nginx haproxy xray ssh dropbear ws openvpn-server@server-tcp \
+        openvpn-server@server-udp borneo-tls-renew.timer; do
+        systemctl is-active --quiet "$unit" || { print_error "Layanan $unit tidak aktif"; return 1; }
+    done
+}
+
 function instal(){
     clear
     update_progress 2 "MEMULAI PROSES INSTALASI"
-    first_setup
-    nginx_install
+    first_setup || instal_gagal "Instalasi HAProxy"
+    nginx_install || instal_gagal "Instalasi NGINX"
     update_progress 10 "INSTALL NGINX PAKET DASAR"
     base_package
     update_progress 15 "CEK PROSES INSTAL DENGAN KETIK DI VPS : tail -f /root/install_ssh.log"
-    make_folder_xray
+    make_folder_xray || instal_gagal "Pembuatan direktori Xray/bot"
     update_progress 25 "BUAT FOLDER XRAY & PASANG DOMAIN"
-    pasang_domain
+    pasang_domain || instal_gagal "Pemilihan domain"
     update_progress 45 "INSTALL SSL CERTIFICATE"
-    pasang_ssl
+    pasang_ssl || instal_gagal "Penerbitan atau pemasangan TLS"
     
     # Bagian ini akan menginstall Xray versi TERBARU dulu
     update_progress 60 "INSTALL XRAY CORE TERBARU"
-    install_xray
+    install_xray || instal_gagal "Konfigurasi Xray/NGINX/HAProxy"
     
     update_progress 70 "SETUP SSH & NETWORKING"
     ssh
     udp_mini
-    ssh_slow
+    ssh_slow || instal_gagal "Instalasi SlowDNS"
     ins_udpSSH
     ins_SSHD
     update_progress 75 "INSTALL SSHD * DROPBEAR"
@@ -1181,7 +1226,7 @@ function instal(){
     ins_vnstat
     
     update_progress 85 "SETUP VPN PROTOCOLS"
-    ins_openvpn
+    ins_openvpn || instal_gagal "Instalasi OpenVPN"
     ins_backup
     ins_swab
     ins_banner
@@ -1190,15 +1235,18 @@ function instal(){
     ins_epro
     install_zivpn
     ins_restart
-    menu
+    menu || instal_gagal "Instalasi menu"
     profile
-    enable_services
-    restart_system
+    enable_services || instal_gagal "Aktivasi NGINX/HAProxy/Xray"
     
     # --- PROSES DOWNGRADE DISISIPKAN DI SINI ---
     echo -e "${YELLOW}Melakukan Downgrade Xray ke v25.1.30 untuk stabilitas...${NC}"
     downgrade_xray
     # ------------------------------------------
+
+    schedule_tls || instal_gagal "Penjadwalan renewal TLS"
+    validate_install || instal_gagal "Validasi TLS dan layanan"
+    restart_system
 
     update_progress 100 "INSTALASI SELESAI! REBOOTING..."
     sleep 2
